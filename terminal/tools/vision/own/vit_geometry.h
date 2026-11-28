@@ -62,6 +62,7 @@ struct VitGeometry {
 
     bool minicpmv() const { return projector == "minicpmv4_7"; }
     bool inkling() const { return projector == "inkling2v"; }
+    bool deepseek4v() const { return projector == "deepseek4v"; }
     // tokens a patch grid gives: (w / merge) * (h / merge) for a w x h patch grid
     int align() const { return patch * merge; }   // image sides are multiples of this
 };

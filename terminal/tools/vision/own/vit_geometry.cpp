@@ -185,6 +185,58 @@ bool inkling2v_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     return true;
 }
 
+// DeepSeek-V4-Flash-Vision's tower (deepseek4v): RMSNorm, separate q/k/v/o with biases, 2D RoPE, SwiGLU FFN without biases,
+// post_ln (RMSNorm), 3x3 patch merge + 2-layer erf-GELU aligner (mm.1, mm.2) + 4 sentinel embeddings (start/end/newline/pad).
+bool deepseek4v_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
+    g.norm = NormKind::RMSNorm;
+    g.act = ActKind::Silu;
+    g.fused_qkv = false;
+    g.gated_ffn = true;
+    g.patch_taps = 1;
+    g.pre_ln = false;
+    g.post_ln = true;
+    g.mm_bias = true;
+    uint32_t sf = 0;
+    if (gg.get_u32("clip.vision.projector.scale_factor", sf) && sf > 0 && sf <= 16) g.merge = (int) sf;
+    else g.merge = 3;
+    uint32_t min_px = 0;
+    const int patch_area = g.patch * g.patch * g.merge * g.merge;
+    if (gg.get_u32("clip.vision.image_min_pixels", min_px) && min_px > 0 && patch_area > 0)
+        g.min_tokens = std::max(1, (int) (min_px / (uint32_t) patch_area));
+    g.max_tokens = 2048;
+    const int64_t W = g.width, F = g.ffn;
+    if (!shape_is(gg, "v.patch_embd.weight", {g.patch, g.patch, 3, W}, err) ||
+        !shape_is(gg, "v.patch_embd.bias", {W}, err) ||
+        !shape_is(gg, "v.post_ln.weight", {W}, err))
+        return false;
+    auto vec = [&](const std::string& n, int64_t len) { return shape_is(gg, n, {len}, err); };
+    for (int il = 0; il < g.layers; ++il) {
+        if (!vec(blk(il, "ln1", "weight"), W) || !vec(blk(il, "ln2", "weight"), W)) return false;
+        for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"})
+            if (!shape_is(gg, blk(il, n, "weight"), {W, W}, err) || !vec(blk(il, n, "bias"), W)) return false;
+        if (!shape_is(gg, blk(il, "ffn_gate", "weight"), {W, F}, err) ||
+            !shape_is(gg, blk(il, "ffn_up", "weight"), {W, F}, err) ||
+            !shape_is(gg, blk(il, "ffn_down", "weight"), {F, W}, err))
+            return false;
+    }
+    g.merger_in = (int) (W * g.merge * g.merge);
+    const GgufTensorInfo* m1 = gg.tensor("mm.1.weight");
+    if (!m1 || m1->ne.size() != 2 || m1->ne[0] != g.merger_in) {
+        err = "the deepseek4v tower's mm.1.weight is missing or not [width * merge^2, hidden]";
+        return false;
+    }
+    g.merger_hidden = (int) m1->ne[1];
+    if (!vec("mm.1.bias", g.merger_hidden) ||
+        !shape_is(gg, "mm.2.weight", {g.merger_hidden, g.out_dim}, err) ||
+        !vec("mm.2.bias", g.out_dim) ||
+        !vec("v.token_embd.img_start", g.out_dim) ||
+        !vec("v.token_embd.img_end", g.out_dim) ||
+        !vec("v.token_embd.img_pad", g.out_dim) ||
+        !vec("v.image_newline", g.out_dim))
+        return false;
+    return true;
+}
+
 }  // namespace
 
 bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
@@ -222,6 +274,7 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if (g.projector == "gemma4v") return gemma4_from_gguf(gg, g, err);
     if (g.minicpmv()) return minicpmv47_from_gguf(gg, g, err);
     if (g.inkling()) return inkling2v_from_gguf(gg, g, err);
+    if (g.deepseek4v()) return deepseek4v_from_gguf(gg, g, err);
 
     // the layer layout, from which tensors exist
     g.fused_qkv = gg.tensor(blk(0, "attn_qkv", "weight")) != nullptr;
@@ -287,6 +340,11 @@ bool vit_geometry_supported(const VitGeometry& g, std::string& why) {
     if (g.inkling()) {
         if (g.head_dim % 4 != 0) { why = "a head size that is not a multiple of 4 (the 2D rotary turns pairs in each half of a head)"; return false; }
         if (g.merge < 1 || g.pos_grid < 1) { why = "no merge size or position table"; return false; }
+        return true;
+    }
+    if (g.deepseek4v()) {
+        if (g.head_dim % 4 != 0) { why = "a head size that is not a multiple of 4 (the 2D rotary turns pairs in each half of a head)"; return false; }
+        if (g.merge < 1) { why = "no merge size"; return false; }
         return true;
     }
     if (g.projector != "qwen3vl_merger") { why = "projector type " + g.projector + " is not one of this tower's families"; return false; }

@@ -212,6 +212,49 @@ Size2 inkling_content(int w, int h, const VitGeometry& g, int max_px) {
     if (max_px > 0 && (int64_t) align_up(w, a) * align_up(h, a) > max_px) return smart_resize(w, h, a, 0, max_px);
     return {w, h};
 }
+int dsv4_n_tokens(int bw, int bh, int p, int r) {
+    const int n_llm_w = ((bw / p) + r - 1) / r;
+    const int n_llm_h = ((bh / p) + r - 1) / r;
+    const int rows = (n_llm_h + 1) & ~1;
+    const int row_len = n_llm_w + 1;
+    const int pad_last = (4 - ((1 + rows * row_len + 1) % 4)) % 4;
+    return 1 + rows * row_len + pad_last + 1;
+}
+Size2 dsv4_target_size(int w, int h, const VitGeometry& g, int min_px, int max_tok) {
+    if (w <= 0 || h <= 0) return {0, 0};
+    const int p = g.patch, r = g.merge;
+    if (min_px > 0 && (int64_t) w * h < min_px) {
+        const double up = std::sqrt((double) min_px / ((double) w * h));
+        w = std::max(1, (int) (w * up));
+        h = std::max(1, (int) (h * up));
+    }
+    int bw = align_up(w, p), bh = align_up(h, p);
+    int budget = std::max(16, max_tok - 3);
+    while (dsv4_n_tokens(bw, bh, p, r) > max_tok - 3 && budget >= 16) {
+        const double ratio = (double) h / w;
+        const double max_w_f = std::sqrt((budget - 2) / ratio + 0.25) - 0.5;
+        const double max_h_f = max_w_f * ratio;
+        if (max_w_f < 1.0) {
+            int max_h = (budget - 2) / 2;
+            if (max_h % 2 == 1) max_h -= 1;
+            bw = p * r;
+            bh = std::max(p * r, max_h * p * r);
+        } else if (max_h_f < 2.0) {
+            const int max_w = std::max(((budget - 2) / 2) - 1, 2);
+            bw = max_w * p * r;
+            bh = 2 * p * r;
+        } else {
+            const int max_w_i = (int) std::floor(max_w_f);
+            int max_h_i = (int) std::floor(max_h_f);
+            if (max_h_i % 2 == 1) max_h_i -= 1;
+            const double beta = std::min((double) max_w_i * p * r / w, (double) std::max(2, max_h_i) * p * r / h);
+            bw = std::max(p, (int) std::floor(w * beta / p) * p);
+            bh = std::max(p, (int) std::floor(h * beta / p) * p);
+        }
+        budget -= 1;
+    }
+    return {bw, bh};
+}
 }  // namespace
 
 Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_tokens) {
@@ -222,6 +265,10 @@ Size2 prepared_size(int w, int h, const VitGeometry& g, int min_tokens, int max_
         if (w <= 0 || h <= 0) return {0, 0};
         const Size2 c = inkling_content(w, h, g, max_px);
         return {align_up(c.w, g.align()), align_up(c.h, g.align())};
+    }
+    if (g.deepseek4v()) {
+        const int max_tok = max_tokens > 0 ? max_tokens : g.max_tokens;
+        return dsv4_target_size(w, h, g, min_px, max_tok);
     }
     return smart_resize(w, h, g.align(), min_px, max_px);
 }

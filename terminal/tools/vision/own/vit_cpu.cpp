@@ -48,6 +48,11 @@ struct InkLayer {     // inkling2v: LayerNorms, q / k / v / o with biases, layer
     Mat q, k, v, o, up, down;
 };
 
+struct DsvLayer {     // deepseek4v: RMSNorms, q / k / v / o with biases, SwiGLU FFN without biases
+    std::vector<float> ln1, ln2, q_b, k_b, v_b, o_b;
+    Mat q, k, v, o, gate, up, down;
+};
+
 // ggml's erf GELU (FFN_GELU_ERF): 0.5 x (1 + erf(x / sqrt 2))
 void gelu_erf_rows(float* x, size_t ld, int rows, int n) {
     for (int r = 0; r < rows; ++r) {
@@ -84,6 +89,8 @@ struct VitCpu::Impl {
     Mat ds_up, ds_down, mm_up, mm_down;
     std::vector<InkLayer> ilayers;            // inkling2v
     std::vector<float> cls, pre_w, pre_b;     // inkling2v: the CLS row (its embedding plus its position) and the first norm
+    std::vector<DsvLayer> dlayers;            // deepseek4v
+    std::vector<float> dsv_start, dsv_end, dsv_pad, dsv_newline;
     std::unique_ptr<Team> team;
     int team_threads = 0;
 
@@ -224,6 +231,8 @@ struct VitCpu::Impl {
     bool encode_minicpmv(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     bool load_inkling(const Gguf& gg, std::string& err);
     bool encode_inkling(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+    bool load_deepseek4v(const Gguf& gg, std::string& err);
+    bool encode_deepseek4v(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 };
 
 VitCpu::VitCpu() : impl_(new Impl()) {}
@@ -240,6 +249,7 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
     if (g.projector == "gemma4v") return m.load_gemma4(gg, err);
     if (g.minicpmv()) return m.load_minicpmv(gg, err);
     if (g.inkling()) return m.load_inkling(gg, err);
+    if (g.deepseek4v()) return m.load_deepseek4v(gg, err);
     // the patch embedding: the two temporal taps summed (a still picture is fed to both), kept float32 (a small matrix)
     {
         const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
@@ -289,11 +299,12 @@ int vit_cpu_round_kind(int weight_kind, const char* env) {
 bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     Impl& m = *impl_;
     const VitGeometry& g = m.g;
-    if (g.projector == "gemma4v" || g.minicpmv() || g.inkling()) {
-        if (m.glayers.empty() && m.mlayers.empty() && m.ilayers.empty()) { err = "the tower is not loaded"; return false; }
+    if (g.projector == "gemma4v" || g.minicpmv() || g.inkling() || g.deepseek4v()) {
+        if (m.glayers.empty() && m.mlayers.empty() && m.ilayers.empty() && m.dlayers.empty()) { err = "the tower is not loaded"; return false; }
         const int nth = threads > 0 ? threads : (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
         if (!m.team || m.team_threads != nth) { m.team.reset(new Team(nth)); m.team_threads = nth; }
         if (g.inkling()) return m.encode_inkling(img, rows, nx, ny, err);
+        if (g.deepseek4v()) return m.encode_deepseek4v(img, rows, nx, ny, err);
         return g.minicpmv() ? m.encode_minicpmv(img, rows, nx, ny, err) : m.encode_gemma4(img, rows, nx, ny, err);
     }
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
@@ -1098,6 +1109,178 @@ bool VitCpu::Impl::encode_inkling(const PreparedImage& img, std::vector<float>& 
     }
     nx = ox;
     ny = oy;
+    return true;
+}
+
+bool VitCpu::Impl::load_deepseek4v(const Gguf& gg, std::string& err) {
+    {
+        const GgufTensorInfo* t = gg.tensor("v.patch_embd.weight");
+        if (!t) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+        patch_w.kind = 0;
+        patch_w.rows = g.width;
+        patch_w.cols = 3 * g.patch * g.patch;
+        patch_w.f32.resize((size_t) t->nelem());
+        if (!gg.read_f32(*t, patch_w.f32.data(), err)) return false;
+    }
+    if (!read_f(gg, "v.patch_embd.bias", patch_b, err) || !read_f(gg, "v.post_ln.weight", post_w, err) ||
+        !read_m(gg, "mm.1.weight", mm0, err) || !read_f(gg, "mm.1.bias", mm0_b, err) ||
+        !read_m(gg, "mm.2.weight", mm2, err) || !read_f(gg, "mm.2.bias", mm2_b, err) ||
+        !read_f(gg, "v.token_embd.img_start", dsv_start, err) || !read_f(gg, "v.token_embd.img_end", dsv_end, err) ||
+        !read_f(gg, "v.token_embd.img_pad", dsv_pad, err) || !read_f(gg, "v.image_newline", dsv_newline, err))
+        return false;
+    dlayers.assign((size_t) g.layers, DsvLayer{});
+    for (int il = 0; il < g.layers; ++il) {
+        DsvLayer& L = dlayers[(size_t) il];
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        if (!read_f(gg, p + "ln1.weight", L.ln1, err) || !read_f(gg, p + "ln2.weight", L.ln2, err) ||
+            !read_m(gg, p + "attn_q.weight", L.q, err) || !read_f(gg, p + "attn_q.bias", L.q_b, err) ||
+            !read_m(gg, p + "attn_k.weight", L.k, err) || !read_f(gg, p + "attn_k.bias", L.k_b, err) ||
+            !read_m(gg, p + "attn_v.weight", L.v, err) || !read_f(gg, p + "attn_v.bias", L.v_b, err) ||
+            !read_m(gg, p + "attn_out.weight", L.o, err) || !read_f(gg, p + "attn_out.bias", L.o_b, err) ||
+            !read_m(gg, p + "ffn_gate.weight", L.gate, err) || !read_m(gg, p + "ffn_up.weight", L.up, err) ||
+            !read_m(gg, p + "ffn_down.weight", L.down, err))
+            return false;
+    }
+    return true;
+}
+
+bool VitCpu::Impl::encode_deepseek4v(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn, K = g.merge;
+    if (HD > 128 || HD % 4 != 0) { err = "this head size is not handled by the CPU tower"; return false; }
+    if (img.w <= 0 || img.h <= 0 || img.w % P != 0 || img.h % P != 0) { err = "the picture size is not a multiple of patch"; return false; }
+    const int pw = img.w / P, ph = img.h / P, N = pw * ph;
+    const CpuOps& o = *ops;
+    const int nth = team->size();
+    std::vector<std::vector<float>> scratch((size_t) nth, std::vector<float>((size_t) kKC * 2 * o.NR));
+    const int R = std::min(N, kRowsChunk);
+
+    const int K0 = 3 * P * P;
+    std::vector<float> x((size_t) N * D);
+    {
+        std::vector<float> A((size_t) R * K0);
+        const size_t plane = (size_t) img.w * img.h;
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            rows_par(rn, [&](int i) {
+                const int t = r0 + i, py = t / pw, px = t % pw;
+                float* a = &A[(size_t) i * K0];
+                for (int c = 0; c < 3; ++c)
+                    for (int ky = 0; ky < P; ++ky)
+                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P],
+                                    (size_t) P * sizeof(float));
+            });
+            linear(patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, patch_b.data(), false, scratch);
+        }
+    }
+
+    const int half = HD / 2, quarter = HD / 4;
+    std::vector<float> rc((size_t) ph * quarter), rs((size_t) ph * quarter), cc((size_t) pw * quarter), cs((size_t) pw * quarter);
+    {
+        const float theta_scale = std::pow(g.rope_theta, -2.0f / (float) half);
+        std::vector<float> inv((size_t) quarter);
+        float th = 1.0f;
+        for (int j = 0; j < quarter; ++j) { inv[(size_t) j] = th; th *= theta_scale; }
+        for (int p = 0; p < ph; ++p)
+            for (int j = 0; j < quarter; ++j) { const float a = (float) p * inv[(size_t) j]; rc[(size_t) p * quarter + j] = std::cos(a); rs[(size_t) p * quarter + j] = std::sin(a); }
+        for (int p = 0; p < pw; ++p)
+            for (int j = 0; j < quarter; ++j) { const float a = (float) p * inv[(size_t) j]; cc[(size_t) p * quarter + j] = std::cos(a); cs[(size_t) p * quarter + j] = std::sin(a); }
+    }
+    const float kq_scale = 1.0f / std::sqrt((float) HD);
+
+    const size_t slack = 256, D3 = (size_t) 3 * D;
+    std::vector<float> qkv((size_t) N * D3 + slack, 0.0f), ctx((size_t) N * D), hbuf((size_t) R * D), tmp((size_t) R * D);
+    std::vector<float> gb((size_t) R * F), ub((size_t) R * F);
+    const int Np = (N + 63) / 64 * 64, OD = (HD + 15) / 16 * 16, QB = kQBDefault;
+    std::vector<float> KT((size_t) H * HD * Np, 0.0f), VP((size_t) H * N * HD + slack, 0.0f);
+    std::vector<std::vector<float>> sscr((size_t) nth, std::vector<float>((size_t) QB * kTK + (size_t) QB * OD + 2 * QB));
+    const float eps = g.eps;
+
+    for (const DsvLayer& L : dlayers) {
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            rows_par(rn, [&](int i) { rms_row(&x[(size_t) (r0 + i) * D], &hbuf[(size_t) i * D], D, L.ln1.data(), eps); });
+            float* dst = qkv.data() + (size_t) r0 * D3;
+            linear(L.q, hbuf.data(), (size_t) D, rn, dst, D3, 0, L.q_b.data(), false, scratch);
+            linear(L.k, hbuf.data(), (size_t) D, rn, dst + D, D3, 0, L.k_b.data(), false, scratch);
+            linear(L.v, hbuf.data(), (size_t) D, rn, dst + 2 * D, D3, 0, L.v_b.data(), false, scratch);
+        }
+        rows_par(N, [&](int t) {
+            float* row = qkv.data() + (size_t) t * D3;
+            const int py = t / pw, px = t % pw;
+            o.rope_row(row, (size_t) D, H, HD, &rc[(size_t) py * quarter], &rs[(size_t) py * quarter],
+                       &cc[(size_t) px * quarter], &cs[(size_t) px * quarter]);
+            for (int i = 0; i < D; ++i) row[i] *= kq_scale;
+        });
+        attention(qkv.data(), N, ctx.data(), KT, VP, sscr);
+        for (int r0 = 0; r0 < N; r0 += R) {
+            const int rn = std::min(R, N - r0);
+            linear(L.o, ctx.data() + (size_t) r0 * D, (size_t) D, rn, tmp.data(), (size_t) D, 0, L.o_b.data(), false, scratch);
+            rows_par(rn, [&](int i) {
+                const float* t = &tmp[(size_t) i * D];
+                float* xr = &x[(size_t) (r0 + i) * D];
+                for (int d = 0; d < D; ++d) xr[d] += t[d];
+                rms_row(xr, &hbuf[(size_t) i * D], D, L.ln2.data(), eps);
+            });
+            linear(L.gate, hbuf.data(), (size_t) D, rn, gb.data(), (size_t) F, 0, nullptr, false, scratch);
+            linear(L.up, hbuf.data(), (size_t) D, rn, ub.data(), (size_t) F, 0, nullptr, false, scratch);
+            rows_par(rn, [&](int i) {
+                float* a = &gb[(size_t) i * F];
+                const float* u = &ub[(size_t) i * F];
+                for (int j = 0; j < F; ++j) a[j] = (a[j] / (1.0f + std::exp(-a[j]))) * u[j];
+            });
+            linear(L.down, gb.data(), (size_t) F, rn, tmp.data(), (size_t) D, 0, nullptr, false, scratch);
+            rows_par(rn, [&](int i) {
+                const float* t = &tmp[(size_t) i * D];
+                float* xr = &x[(size_t) (r0 + i) * D];
+                for (int d = 0; d < D; ++d) xr[d] += t[d];
+            });
+        }
+    }
+    rows_par(N, [&](int t) { rms_row(&x[(size_t) t * D], &x[(size_t) t * D], D, post_w.data(), eps); });
+
+    // 3x3 patch merge (im2col on [x, y, D], zero-padded to multiples of K) + 2-layer erf-GELU aligner
+    const int n_llm_w = (pw + K - 1) / K, n_llm_h = (ph + K - 1) / K, n_grid = n_llm_w * n_llm_h;
+    const int Kin = g.merger_in, Hid = g.merger_hidden, O = g.out_dim;
+    std::vector<float> merged((size_t) n_grid * Kin, 0.0f);
+    rows_par(n_grid, [&](int t) {
+        const int ox = t % n_llm_w, oy = t / n_llm_w;
+        float* dst = &merged[(size_t) t * Kin];
+        for (int c = 0; c < D; ++c)
+            for (int ky = 0; ky < K; ++ky) {
+                const int py = oy * K + ky;
+                if (py >= ph) continue;
+                for (int kx = 0; kx < K; ++kx) {
+                    const int px = ox * K + kx;
+                    if (px < pw) dst[((size_t) c * K + ky) * K + kx] = x[((size_t) py * pw + px) * D + c];
+                }
+            }
+    });
+    std::vector<float> aligned((size_t) n_grid * O, 0.0f);
+    const int RM = std::max(1, std::min(n_grid, kRowsChunk / 4));
+    std::vector<float> m1((size_t) RM * Hid);
+    for (int r0 = 0; r0 < n_grid; r0 += RM) {
+        const int rn = std::min(RM, n_grid - r0);
+        linear(mm0, merged.data() + (size_t) r0 * Kin, (size_t) Kin, rn, m1.data(), (size_t) Hid, 0, mm0_b.data(), false, scratch);
+        rows_par(rn, [&](int i) { gelu_erf_rows(&m1[(size_t) i * Hid], (size_t) Hid, 1, Hid); });
+        linear(mm2, m1.data(), (size_t) Hid, rn, aligned.data() + (size_t) r0 * O, (size_t) O, 0, mm2_b.data(), false, scratch);
+    }
+
+    // N-layout token block: [START] <interleaved row pairs + NEWLINE / PAD> [PAD]*pad_last [END]
+    const int bl_rows = (n_llm_h + 1) & ~1, row_len = n_llm_w + 1;
+    const int pad_last = (4 - ((1 + bl_rows * row_len + 1) % 4)) % 4;
+    const int n_out = 1 + bl_rows * row_len + pad_last + 1;
+    rows.resize((size_t) n_out * O);
+    std::memcpy(&rows[0], dsv_start.data(), sizeof(float) * (size_t) O);
+    for (int t = 0; t < bl_rows * row_len; ++t) {
+        const int grp = t / (2 * row_len), rem = t % (2 * row_len), c = rem / 2, r = 2 * grp + rem % 2;
+        const float* src_row = (r >= n_llm_h) ? dsv_pad.data() : (c == n_llm_w) ? dsv_newline.data() : &aligned[((size_t) r * n_llm_w + c) * O];
+        std::memcpy(&rows[(size_t) (1 + t) * O], src_row, sizeof(float) * (size_t) O);
+    }
+    for (int i = 0; i < pad_last; ++i)
+        std::memcpy(&rows[(size_t) (1 + bl_rows * row_len + i) * O], dsv_pad.data(), sizeof(float) * (size_t) O);
+    std::memcpy(&rows[(size_t) (n_out - 1) * O], dsv_end.data(), sizeof(float) * (size_t) O);
+    nx = n_out;
+    ny = 1;
     return true;
 }
 
