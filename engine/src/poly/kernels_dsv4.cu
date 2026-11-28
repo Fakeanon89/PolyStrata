@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -774,15 +775,27 @@ idx_mma_kernel(const float* __restrict__ q, const float* __restrict__ w, const u
     }
 }
 
-bool idx_mma_runs() {
+template <class K>
+bool mma_runs_on_current_dev(K kernel, std::atomic<int>* cache) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    const int c = cache[dev].load(std::memory_order_relaxed);
+    if (c != 0) return c == 2;
     cudaFuncAttributes a{};
-    return cudaFuncGetAttributes(&a, idx_mma_kernel) == cudaSuccess && a.ptxVersion >= 80 && a.binaryVersion >= 80;
+    const bool ok = cudaFuncGetAttributes(&a, kernel) == cudaSuccess && a.ptxVersion >= 80 && a.binaryVersion >= 80;
+    cache[dev].store(ok ? 2 : 1, std::memory_order_relaxed);
+    return ok;
+}
+
+bool idx_mma_runs() {
+    static std::atomic<int> cache[64]{};
+    return mma_runs_on_current_dev(idx_mma_kernel, cache);
 }
 
 // This build runs attend_mma_kernel on the current card: compiled for Ampere or newer, not from an older PTX.
 bool attend_mma_runs() {
-    cudaFuncAttributes a{};
-    return cudaFuncGetAttributes(&a, attend_mma_kernel) == cudaSuccess && a.ptxVersion >= 80 && a.binaryVersion >= 80;
+    static std::atomic<int> cache[64]{};
+    return mma_runs_on_current_dev(attend_mma_kernel, cache);
 }
 #endif
 
@@ -836,7 +849,7 @@ void dsv4_idx_score(const float* q, const float* w, const uint16_t* keys, float*
     const long long visible = (at ? room : pos + rows) / ratio;   // the last token sees the most
     if (rows <= 0 || visible == 0) return;
 #if !defined(__HIPCC__)
-    static const bool mma = idx_mma_runs();
+    const bool mma = idx_mma_runs();
     if (n_head == IDX_MMA_HEADS && rows >= GROUP_ROWS && mma) {
         idx_mma_kernel<<<dim3(grid((int) visible, IDX_CHUNK), rows), 4 * WARP, 0, cs(stream)>>>(
             q, w, keys, score, score_stride, ratio, (long long) pos, scale, at);
@@ -868,7 +881,7 @@ void dsv4_attend(const float* q, const uint16_t* raw, int ring, int window, cons
     // a batch: its shared memory does not grow with the keys.  A few tokens keep a block a head, which spreads a
     // token over more of the card.
 #if !defined(__HIPCC__)
-    static const bool mma = attend_mma_runs();
+    const bool mma = attend_mma_runs();
     if (rows >= GROUP_ROWS && dim == MMA_DIM && mma) {
         static unsigned done = 0;
         if (MMA_SMEM <= allow_smem(attend_mma_kernel, done)) {
